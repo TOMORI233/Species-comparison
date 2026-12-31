@@ -63,53 +63,105 @@ writeStimulusSet(iciStimuli,string(outDir),fs, ...
     randomSeed=randomSeed,params=params);
 
 %% 10.2 Different duration / click number
+% One packed trial per ICI: N = 1, 2, 4, ..., 512 in ascending order.
+% mu.ctgen generates one click at the beginning of every ICI, so replace
+% the final ICI of each N block (including N=1) by restMs. This preserves
+% exactly N clicks per block and leaves a full rest interval after the
+% final click of the packed trial. No additional sweep rest is needed.
 ICIvalues = [3 4];
 clickNumbers = 2.^(0:9);
-clickNumberGroups = {clickNumbers(1:5),clickNumbers(6:10)};
-clickNumberGroupNames = ["N1-16","N32-512"];
-
-durationStimuli = repmat(makeStimulusRecord("placeholder","placeholder",0),0,1);
-for ici = ICIvalues
-    for nClick = clickNumbers
-        [wave,actualICI] = makeClickTrain(repmat(ici,nClick,1),fs);
-        id = sprintf('DifferentDuration_I%g_N%d',ici,nClick);
-        meta = struct('module',"DifferentDuration",'ICI_ms',ici, ...
-            'nClick',nClick,'nominalDurationMs',nClick*ici);
-
-        durationStimuli(end+1) = makeStimulusRecord(string(id), ...
-            sprintf('%d clicks at ICI %g ms',nClick,ici), ...
-            wave,iciSeqMs=actualICI,meta=meta); %#ok<AGROW>
-    end
-end
+nPatterns = numel(clickNumbers);
+lastICIindex = cumsum(clickNumbers);
+firstICIindex = [1,lastICIindex(1:end-1)+1];
 
 for iICI = 1:numel(ICIvalues)
     ici = ICIvalues(iICI);
 
-    for iGroup = 1:numel(clickNumberGroups)
-        selected = arrayfun(@(s) ...
-            s.meta.ICI_ms==ici && ...
-            ismember(s.meta.nClick,clickNumberGroups{iGroup}), ...
-            durationStimuli);
-        currentStimuli = durationStimuli(selected);
+    % Generate one continuous sequence instead of separate WAVs per N.
+    packedICI = repmat(ici,sum(clickNumbers),1);
+    packedICI(lastICIindex) = restMs;
+    [wave,actualICI] = makeClickTrain(packedICI,fs);
+    assert(numel(actualICI)==sum(clickNumbers) && ...
+        all(abs(actualICI-packedICI)<1e-8), ...
+        'Protocol10:UnexpectedICISequence', ...
+        'The click generator must preserve the packed ICI sequence.');
 
-        params = struct();
-        params.protocol = "Offset - 10.2 Different Duration";
-        params.ICI_ms = ici;
-        params.clickNumbers = clickNumberGroups{iGroup};
-        params.restMs = restMs;
-        params.nConditions = numel(currentStimuli);
+    % Measure the actual sample boundaries from the waveform; mu.ctgen
+    % quantizes each ICI individually, so nominal cumulative ms can drift.
+    clickOnsetSamples = find(wave>0 & [true;wave(1:end-1)<=0]);
+    clickEndSamples = find(wave>0 & [wave(2:end)<=0;true]);
+    assert(numel(clickOnsetSamples)==sum(clickNumbers) && ...
+        numel(clickEndSamples)==sum(clickNumbers), ...
+        'Protocol10:UnexpectedClickCount', ...
+        'The packed trial must contain exactly sum(clickNumbers) clicks.');
+    actualIntervalSamples = diff([clickOnsetSamples;numel(wave)+1]);
 
-        outDir = fullfile(projectRoot,'Stimuli','P10_Offset', ...
-            '10.2_DifferentDuration', ...
-            sprintf('ICI%gms_%s',ici,char(clickNumberGroupNames(iGroup))));
+    patternInfo = struct([]);
+    for iN = 1:nPatterns
+        nClick = clickNumbers(iN);
+        firstIndex = firstICIindex(iN);
+        lastIndex = lastICIindex(iN);
+        startSample = clickOnsetSamples(firstIndex);
+        lastOnsetSample = clickOnsetSamples(lastIndex);
+        endSample = clickEndSamples(lastIndex);
+        blockEndSample = lastOnsetSample+actualIntervalSamples(lastIndex)-1;
 
-        assert(numel(currentStimuli)<10, ...
-            'TDTFileLimit:TooManyWAVs', ...
-            'Each playback folder must contain fewer than 10 WAV files.');
-        writeStimulusSet(currentStimuli,string(outDir),fs, ...
-            nRepeat=nRepeat,restMs=restMs, ...
-            randomSeed=randomSeed+10*iICI+iGroup,params=params);
+        % All sample indices are 1-based; onset times are relative to the
+        % first sample of the WAV. End times mark the exclusive boundary.
+        patternInfo(iN).playbackOrder = iN;
+        patternInfo(iN).patternID = string(sprintf('DifferentDuration_I%g_N%d',ici,nClick));
+        patternInfo(iN).nClick = nClick;
+        patternInfo(iN).ICI_ms = ici;
+        patternInfo(iN).nominalDurationMs = nClick*ici;
+        patternInfo(iN).patternStartSample = startSample;
+        patternInfo(iN).patternEndSample = endSample; % last nonzero sample
+        patternInfo(iN).patternStartTimeMs = (startSample-1)/fs*1000;
+        patternInfo(iN).patternEndTimeMs = endSample/fs*1000;
+        patternInfo(iN).patternDurationMs = (endSample-startSample+1)/fs*1000;
+        patternInfo(iN).firstEventOnsetSample = startSample;
+        patternInfo(iN).lastEventOnsetSample = lastOnsetSample;
+        patternInfo(iN).firstEventOnsetTimeMs = (startSample-1)/fs*1000;
+        patternInfo(iN).lastEventOnsetTimeMs = (lastOnsetSample-1)/fs*1000;
+        patternInfo(iN).followingICI_ms = actualIntervalSamples(lastIndex)/fs*1000;
+        patternInfo(iN).nextEventWithinFile = iN<nPatterns;
+        patternInfo(iN).interPatternGapSamples = blockEndSample-endSample;
+        patternInfo(iN).blockEndSample = blockEndSample; % includes rest
+        patternInfo(iN).combinedIntervalStartIndex = firstIndex;
+        patternInfo(iN).combinedIntervalEndIndex = lastIndex;
+        patternInfo(iN).iciSeqMs = repmat(ici,nClick,1); % original, before packing
+        patternInfo(iN).packedICIseqMs = actualICI(firstIndex:lastIndex);
+        patternInfo(iN).actualICIseqMs = actualIntervalSamples(firstIndex:lastIndex)/fs*1000;
+        patternInfo(iN).metadata = struct('module',"DifferentDuration", ...
+            'ICI_ms',ici,'nClick',nClick,'nominalDurationMs',nClick*ici);
     end
+
+    id = string(sprintf('DifferentDuration_I%g_Packed',ici));
+    meta = struct('module',"DifferentDuration",'ICI_ms',ici, ...
+        'clickNumbers',clickNumbers,'nPatterns',nPatterns, ...
+        'patternOrder',1:nPatterns,'restTimeMs',restMs, ...
+        'actualRestTimeMs',patternInfo(end).followingICI_ms, ...
+        'packingMethod',"Replace each N block's final ICI with restMs", ...
+        'patternInfo',patternInfo);
+    currentStimuli = makeStimulusRecord(id, ...
+        sprintf('ICI %g ms, N=1 to 512 ascending',ici), ...
+        wave,iciSeqMs=actualICI,meta=meta);
+
+    params = struct();
+    params.protocol = "Offset - 10.2 Different Duration";
+    params.ICI_ms = ici;
+    params.clickNumbers = clickNumbers;
+    params.nPatterns = nPatterns;
+    params.nConditions = 1;
+    params.nDurationConditions = nPatterns;
+    params.restTimeBetweenPatternsMs = restMs;
+    params.repeatWholePackedFile = nRepeat;
+    params.patternOrderNote = "Ascending N in every trial; final rest is included in the WAV.";
+
+    outDir = fullfile(projectRoot,'Stimuli','P10_Offset', ...
+        '10.2_DifferentDuration',sprintf('ICI%gms',ici));
+    writeStimulusSet(currentStimuli,string(outDir),fs, ...
+        nRepeat=nRepeat,restMs=0,randomize=false, ...
+        randomSeed=randomSeed+10*iICI,params=params);
 end
 
 %% 10.3 Effective window: irregular history followed by a regular tail
